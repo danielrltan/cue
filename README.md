@@ -25,7 +25,7 @@ Debugging: `open --env CUE_DEBUG=1 --stderr /tmp/cue.log /Applications/Cue.app` 
 - Each meeting is a session: it starts when Cue opens or when you pick Clear Conversation in the menu bar (a check mark confirms it), and a new one starts by itself after 20 minutes of silence. Cue keeps a running summary of the meeting, so follow-ups like "that number you mentioned" work.
 - `⌘[` answers whatever was just said, for questions it missed.
 - `⌘]` (Answer my words) treats whatever is said next as a question, even a statement ("to clarify, you want me to... correct?"). It answers after a 1 s pause; press `⌘]` again to cancel.
-- `⌘\` show/hide, type a question and `⏎`, `esc` hide. The panel wraps around the notch: the wave sits left of it (green bars are the meeting, amber bars are you, yellow dots when it's quiet; click to pause, which turns the mic and meeting audio off) and the source notes sit right of it.
+- `⌘\` show/hide (or hover the notch until it swells, then click), type a question and `⏎`, `esc` hide. The panel wraps around the notch: the wave sits in the space left of it (green bars are the meeting, amber bars are you, yellow dots when it's quiet; click to pause, which turns the mic and meeting audio off) and the source notes sit right of it.
 - Hover over the panel and hold `↓` / `↑` to scroll the answer smoothly; a tap moves a short step. Cue only takes the arrow keys while the pointer is over it.
 - The answer box is editable: click into it to type or paste your own notes. The next answer replaces whatever is there.
 - `⌘=` / `⌘-` in the panel, or Text Size in the menu bar, changes the text size.

@@ -425,7 +425,7 @@ final class WaveView: NSView {
 
     func set(_ i: Int, _ v: Float) { targets[i] = max(targets[i], CGFloat(v)) }
 
-    let count = 14
+    let count = 18
     lazy var jitter = [CGFloat](repeating: 0.7, count: count)
     lazy var jitterTarget = [CGFloat](repeating: 0.7, count: count)
     lazy var core = [CGFloat](repeating: 0.15, count: count)
@@ -465,7 +465,7 @@ final class WaveView: NSView {
             let a = them * (1 - wMe), b = me * wMe
             let amp = min(1, (a + b) * jitter[k] * 1.6)
             let bh = max(minH, pow(amp, 0.75) * (h - 2))
-            let x = w - CGFloat(n - k) * pitch + (pitch - barW)
+            let x = CGFloat(k) * pitch
             func capsule(_ height: CGFloat) -> NSBezierPath {
                 NSBezierPath(roundedRect: NSRect(x: x, y: (h - height) / 2, width: barW, height: height), xRadius: barW / 2, yRadius: min(barW, height) / 2)
             }
@@ -612,12 +612,18 @@ final class NotchView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let hoverArea { removeTrackingArea(hoverArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect], owner: self)
         addTrackingArea(area)
         hoverArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) { onHover?(true) }
+    func setCursor(_ event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        (handles().first { $0.0.contains(p) }?.1 ?? .arrow).set()
+    }
+    override func cursorUpdate(with event: NSEvent) { setCursor(event) }
+    override func mouseMoved(with event: NSEvent) { setCursor(event) }
+    override func mouseEntered(with event: NSEvent) { setCursor(event); onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
 
     static func corner(_ p: CGMutablePath, _ c: CGPoint, _ i: CGVector, _ o: CGVector, _ r: CGFloat) {
@@ -651,6 +657,7 @@ final class NotchView: NSView {
 
 final class ArrowEditor: NSTextView {
     override func resetCursorRects() { addCursorRect(visibleRect, cursor: .arrow) }
+    override func mouseEntered(with event: NSEvent) { super.mouseEntered(with: event); NSCursor.arrow.set() }
     override func cursorUpdate(with event: NSEvent) { NSCursor.arrow.set() }
     override func mouseMoved(with event: NSEvent) { NSCursor.arrow.set() }
     override func mouseDragged(with event: NSEvent) { super.mouseDragged(with: event); NSCursor.arrow.set() }
@@ -671,12 +678,16 @@ final class ArrowEditor: NSTextView {
 
 final class ArrowLabel: NSTextField {
     override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.arrow.set() }
 }
 
 final class AskField: NSTextField {
     var onPress: (() -> Void)?
     var onFocus: ((Bool) -> Void)?
     override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func cursorUpdate(with event: NSEvent) { NSCursor.arrow.set() }
+    override func mouseMoved(with event: NSEvent) { NSCursor.arrow.set() }
+    override func mouseEntered(with event: NSEvent) { NSCursor.arrow.set() }
     override func mouseDown(with event: NSEvent) { onPress?(); super.mouseDown(with: event) }
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
@@ -740,6 +751,11 @@ final class FieldPill: NSView {
 let notchCurve = CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0, 1)
 
 final class Panel: NSPanel {
+    var intercept: ((NSEvent) -> Bool)?
+    override func sendEvent(_ event: NSEvent) {
+        if intercept?(event) == true { return }
+        super.sendEvent(event)
+    }
     let editor: ArrowEditor = {
         let e = ArrowEditor()
         e.isFieldEditor = true
@@ -780,8 +796,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var openFrame = NSRect.zero
     var closedFrame = NSRect.zero
     var closing = false
+    var peeking = false
+    var peekArmed = true
+    var peekGen = 0
+    var isOpen: Bool { panel.isVisible && !closing && !peeking }
     var bandTop: NSLayoutConstraint!
-    var waveTrailing: NSLayoutConstraint!
+    var waveLeading: NSLayoutConstraint!
     var sourcesLeading: NSLayoutConstraint!
     var waveCenter: NSLayoutConstraint!
     var waveWidth: NSLayoutConstraint!
@@ -824,6 +844,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildPanel()
         registerHotKeys()
         buildMenuBar()
+        DispatchQueue.main.async { self.watchNotch() }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.local.cue.toggle"), object: nil, queue: .main) { [weak self] _ in self?.toggle() }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.local.cue.clear"), object: nil, queue: .main) { [weak self] _ in self?.clearConversation() }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.local.cue.capture"), object: nil, queue: .main) { [weak self] _ in self?.toggleCapture() }
@@ -942,12 +963,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             question.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: question.bottomAnchor, constant: 2),
         ])
-        waveTrailing = wave.trailingAnchor.constraint(equalTo: content.centerXAnchor, constant: -102)
+        waveLeading = wave.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: bg.flare + 10)
         sourcesLeading = sources.leadingAnchor.constraint(equalTo: content.centerXAnchor, constant: 102)
         waveCenter = wave.centerYAnchor.constraint(equalTo: content.topAnchor, constant: 16)
         waveWidth = wave.widthAnchor.constraint(equalTo: bg.widthAnchor)
         NSLayoutConstraint.activate([
-            bandTop, waveTrailing, sourcesLeading, waveCenter, waveWidth, liveTop,
+            bandTop, waveLeading, sourcesLeading, waveCenter, waveWidth, liveTop,
             wave.heightAnchor.constraint(equalToConstant: 20),
             sources.centerYAnchor.constraint(equalTo: wave.centerYAnchor),
             sources.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
@@ -977,7 +998,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea { notchW = max(0, r.minX - l.maxX) }
         let band = s.safeAreaInsets.top > 0 ? s.safeAreaInsets.top : 28
         let gap = notchW > 0 ? notchW / 2 + 10 : 6
-        waveTrailing.constant = -gap
         sourcesLeading.constant = gap
         waveCenter.constant = band / 2
         bandTop.constant = band + 5
@@ -987,12 +1007,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         contentHeight.constant = h
         openFrame = NSRect(x: s.frame.midX - panelWidth / 2, y: s.frame.maxY - h, width: panelWidth, height: h)
         let small = notchW > 0 ? notchW : 148
-        let m = 72 / (panelWidth - small)
+        let wing = (panelWidth - small) / 2 - bg.flare
+        let waveLen = min(75, wing - 16)
+        waveLeading.constant = bg.flare + (wing - waveLen) / 2
+        let m = waveLen / (panelWidth - small)
         waveWidth.isActive = false
         waveWidth = wave.widthAnchor.constraint(equalTo: bg.widthAnchor, multiplier: m, constant: -small * m)
         waveWidth.isActive = true
         closedFrame = NSRect(x: s.frame.midX - small / 2, y: s.frame.maxY - band, width: small, height: band)
-        if panel.isVisible && !closing { panel.setFrame(openFrame, display: true) }
+        if isOpen { panel.setFrame(openFrame, display: true) }
     }
 
     func resize(_ dw: CGFloat) {
@@ -1010,7 +1033,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func show(focus: Bool) {
         pin()
-        if !panel.isVisible || closing {
+        let opening = !isOpen
+        peeking = false
+        peekGen += 1
+        if opening {
             closing = false
             if !panel.isVisible {
                 panel.setFrame(closedFrame, display: false)
@@ -1041,8 +1067,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func hide() {
-        guard panel.isVisible, !closing else { return }
+        guard isOpen else { return }
         closing = true
+        peekArmed = false
         setArrowKeys(false)
         NSAnimationContext.runAnimationGroup { c in
             c.duration = 0.14
@@ -1057,6 +1084,62 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard self.closing else { return }
             self.closing = false
             self.panel.orderOut(nil)
+        })
+    }
+
+    var peekFrame: NSRect { NSRect(x: closedFrame.minX - 24, y: closedFrame.minY - 9, width: closedFrame.width + 48, height: closedFrame.height + 9) }
+
+    func near(_ r: NSRect, _ pad: CGFloat) -> Bool {
+        let p = NSEvent.mouseLocation
+        return p.x >= r.minX - pad && p.x <= r.maxX + pad && p.y >= r.minY - pad && p.y <= r.maxY + 1
+    }
+
+    func watchNotch() {
+        let t = Timer(timeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
+            guard let self, self.closedFrame != .zero else { return }
+            if self.peeking {
+                if !self.near(self.peekFrame, 8) { self.unpeek() }
+                return
+            }
+            guard !self.panel.isVisible else { return }
+            let inZone = self.near(self.closedFrame, 10)
+            if !self.peekArmed { self.peekArmed = !inZone; return }
+            if inZone { self.peek() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        panel.intercept = { [weak self] e in
+            guard let self, !self.isOpen, !self.closing, e.type == .leftMouseDown else { return false }
+            warmUp()
+            self.index.refresh()
+            self.show(focus: true)
+            return true
+        }
+    }
+
+    func peek() {
+        pin()
+        peeking = true
+        peekGen += 1
+        content.alphaValue = 0
+        panel.setFrame(closedFrame, display: false)
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0.25
+            c.timingFunction = notchCurve
+            panel.animator().setFrame(peekFrame, display: true)
+        }
+    }
+
+    func unpeek() {
+        peeking = false
+        peekGen += 1
+        let gen = peekGen
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = 0.2
+            c.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.9, 0.7)
+            panel.animator().setFrame(closedFrame, display: true)
+        }, completionHandler: {
+            if self.peekGen == gen { self.panel.orderOut(nil) }
         })
     }
 
@@ -1141,7 +1224,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updateArrowKeys() {
-        setArrowKeys(hovering && !(panel.isKeyWindow && panel.firstResponder === output))
+        setArrowKeys(hovering && !peeking && !(panel.isKeyWindow && panel.firstResponder === output))
     }
 
     func setArrowKeys(_ on: Bool) {
@@ -1197,7 +1280,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func toggle() {
-        if panel.isVisible && !closing { hide(); return }
+        if isOpen { hide(); return }
         warmUp()
         index.refresh()
         show(focus: true)
@@ -1364,7 +1447,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         captureArmed = true
         captured = ""
-        if !panel.isVisible || closing { show(focus: false) }
+        if !isOpen { show(focus: false) }
         toast("Listening for your question", icon: "ear.fill", tint: .controlAccentColor, sticky: true)
         captureTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
             guard let self, self.captureArmed, self.captured.isEmpty else { return }
@@ -1398,7 +1481,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         row.spacing = 6
         let size = row.fittingSize
         let w = size.width + 28, h: CGFloat = 34
-        let top = panel.isVisible && !closing ? openFrame.minY : s.frame.maxY - band
+        let top = isOpen ? openFrame.minY : s.frame.maxY - band
         let frame = NSRect(x: s.frame.midX - w / 2, y: top - h - 8, width: w, height: h)
         let p = NSPanel(contentRect: frame, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         p.level = .statusBar
@@ -1504,7 +1587,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         generation += 1
         let gen = generation
         if auto {
-            if !panel.isVisible || closing { show(focus: false) }
+            if !isOpen { show(focus: false) }
         }
         let recentContext = lines.suffix(3).map(\.text).joined(separator: " ")
         let hits = index.search(q + " " + recentContext, prefer: Set(topics))

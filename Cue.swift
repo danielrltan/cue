@@ -1067,6 +1067,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(withTitle: "Show / Hide   ⌘\\", action: #selector(menuToggle), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Answer what was just said   ⌘⇧⏎", action: #selector(menuAnswer), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Answer what's said next   ⌘]", action: #selector(toggleCapture), keyEquivalent: "").target = self
         menu.addItem(.separator())
         listenItem = menu.addItem(withTitle: "Listening", action: #selector(toggleListening), keyEquivalent: "")
         listenItem.target = self
@@ -1353,7 +1354,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toast("Conversation cleared")
     }
 
-    func toggleCapture() {
+    @objc func toggleCapture() {
         captureTimer?.invalidate()
         if captureArmed {
             captureArmed = false

@@ -30,7 +30,7 @@ Debugging: `open --env CUE_DEBUG=1 --stderr /tmp/cue.log /Applications/Cue.app` 
 - The answer box is editable: click into it to type or paste your own notes. The next answer replaces whatever is there.
 - `⌘=` / `⌘-` in the panel, or Text Size in the menu bar, changes the text size.
 - Window Size in the menu bar sets the width: Small, Default, Large or Extra Large. You can also drag either side to any width (it stays centred under the notch); double-click a side to reset. The height stays fixed so answers stay near the top of the screen.
-- The waveform icon in the menu bar has Show, Listening, Show Transcript (off by default), Text Size, Open at Login and Quit.
+- The waveform icon in the menu bar has Show, both answer shortcuts, Listening, Show Transcript (off by default), Text Size, Open at Login and Quit.
 - Orange text means "not backed by your notes": a second check marks lines about you that your notes don't support, and numbers that appear nowhere in the notes or conversation. Don't say orange lines as fact.
 - Without headphones your mic hears the meeting too; Cue drops mic lines that repeat what the meeting audio just said.
 

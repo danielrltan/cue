@@ -25,8 +25,9 @@ Debugging: `open --env CUE_DEBUG=1 --stderr /tmp/cue.log /Applications/Cue.app` 
 - Each meeting is a session: it starts when Cue opens or when you pick Clear Conversation in the menu bar (a check mark confirms it), and a new one starts by itself after 20 minutes of silence. Cue keeps a running summary of the meeting, so follow-ups like "that number you mentioned" work.
 - `⌘⇧⏎` answers whatever was just said, for questions it missed.
 - `⌘]` treats whatever is said next as a question, even a statement ("to clarify, you want me to... correct?"). It answers after a 1 s pause; press `⌘]` again to cancel.
-- `⌘\` show/hide, type a question and `⏎`, `esc` hide. The panel wraps around the notch: the wave sits left of it (yellow is you, green is the meeting; click to pause) and the source notes sit right of it.
+- `⌘\` show/hide, type a question and `⏎`, `esc` hide. The panel wraps around the notch: the wave sits left of it (green bars are the meeting, amber bars are you, yellow dots when it's quiet; click to pause, which turns the mic and meeting audio off) and the source notes sit right of it.
 - Hover over the panel and hold `↓` / `↑` to scroll the answer smoothly; a tap moves a short step. Cue only takes the arrow keys while the pointer is over it.
+- The answer box is editable: click into it to type or paste your own notes. The next answer replaces whatever is there.
 - `⌘=` / `⌘-` in the panel, or Text Size in the menu bar, changes the text size.
 - Window Size in the menu bar sets the width: Small, Default, Large or Extra Large. You can also drag either side to any width (it stays centred under the notch); double-click a side to reset. The height stays fixed so answers stay near the top of the screen.
 - The waveform icon in the menu bar has Show, Listening, Show Transcript (off by default), Text Size, Open at Login and Quit.
@@ -37,7 +38,7 @@ Debugging: `open --env CUE_DEBUG=1 --stderr /tmp/cue.log /Applications/Cue.app` 
 - `vault`: notes folder (default `~/Obsidian Vault`). Only `.md` files are read.
 - `profile`: your About Me note, relative to the vault (default `About Me.md`). Notes in the same folder rank higher in search.
 - `skip`: top-level names to ignore (default `Claude Repos CHANGES.md INDEX.md`), e.g. `defaults write com.local.cue skip -array Archive`
-- `hideFromShare`: `true` hides the panel from screen sharing and recordings (off by default).
+- `hideFromShare`: hides the panel from screen sharing and recordings (on by default; `false` shows it, e.g. to screen-record Cue itself).
 - `model` (default `deepseek-flash`), `baseURL` (default `https://api.deepseek.com`). Any OpenAI-compatible endpoint works.
 - To keep one note out of answers (a mock script, a draft), add `cue: skip` to its frontmatter.
 

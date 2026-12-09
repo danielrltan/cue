@@ -13,6 +13,7 @@ let vaultPath = defaults.string(forKey: "vault") ?? "\(home)/Obsidian Vault"
 let skipDirs = Set(defaults.stringArray(forKey: "skip") ?? ["Claude", "Repos", "CHANGES.md", "INDEX.md"])
 let model = defaults.string(forKey: "model") ?? "deepseek-flash"
 let profilePath = defaults.string(forKey: "profile") ?? "About Me.md"
+let hideFromShare = defaults.object(forKey: "hideFromShare") as? Bool ?? true
 let profileDir = (profilePath as NSString).deletingLastPathComponent
 
 func aboutMe() -> String {
@@ -42,6 +43,8 @@ func stem(_ w: String) -> String {
     }
     return w
 }
+
+func folder(_ note: String) -> String { (note as NSString).deletingLastPathComponent }
 
 func tokens(_ s: String) -> [String] {
     s.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
@@ -91,7 +94,7 @@ final class Index {
         return out
     }
 
-    func search(_ q: String, limit: Int = 8, maxChars: Int = 8000) -> [Chunk] {
+    func search(_ q: String, prefer: Set<String> = [], limit: Int = 8, maxChars: Int = 8000) -> [Chunk] {
         let qt = Set(tokens(q))
         let all = files.values.flatMap { $0.1 }
         guard !qt.isEmpty, !all.isEmpty else { return [] }
@@ -106,11 +109,16 @@ final class Index {
                 let idf = log(1 + (n - df[t]! + 0.5) / (df[t]! + 0.5))
                 s += idf * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * Double(c.len) / avg))
             }
-            return (c, c.note.hasPrefix(profileDir) ? s * 2 : s)
+            if c.note.hasPrefix(profileDir) { s *= 2 }
+            if prefer.contains(folder(c.note)) { s *= 1.8 }
+            return (c, s)
         }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
+        let floor = (scored.first?.1 ?? 0) * 0.35
+        let onTopic = scored.first { prefer.contains(folder($0.0.note)) && $0.1 >= floor }?.1 ?? 0
+        let kept = scored.filter { prefer.contains(folder($0.0.note)) || $0.0.note.hasPrefix(profileDir) || $0.1 > onTopic }
         var out: [Chunk] = []
         var used = 0
-        for (c, _) in scored.prefix(limit) where used + c.text.count <= maxChars || out.isEmpty {
+        for (c, score) in kept.prefix(limit) where score >= floor && (used + c.text.count <= maxChars || out.isEmpty) {
             out.append(c)
             used += c.text.count
         }
@@ -233,13 +241,13 @@ func ask(_ question: String, context: [Chunk], transcript: String = "", onText: 
     } catch let e as URLError where !got && e.code != .cancelled {
         dbg("api \(e.code.rawValue), retrying on a fresh connection")
         resetConnection()
-        try await askOnce(question, context: context, transcript: transcript, onText: onText)
+        try await askOnce(question, context: context, transcript: transcript, wait: 25, onText: onText)
     }
 }
 
-func askOnce(_ question: String, context: [Chunk], transcript: String, onText: @escaping (String) -> Void) async throws {
+func askOnce(_ question: String, context: [Chunk], transcript: String, wait: TimeInterval = 6, onText: @escaping (String) -> Void) async throws {
     var req = try chatRequest(system: systemPrompt, user: notesBlock(context, transcript) + "Question to answer now: \(question)", stream: true, maxTokens: 350)
-    req.timeoutInterval = 5
+    req.timeoutInterval = wait
     let (bytes, resp) = try await api.bytes(for: req)
     if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
         var body = ""
@@ -385,7 +393,7 @@ final class SystemAudio {
         watching = true
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main) { [weak self] _, _ in
-            guard let self else { return }
+            guard let self, self.procID != nil else { return }
             self.stop()
             do { try self.start(); dbg("system audio restarted on new output") } catch { dbg("system audio restart error \(error)") }
         }
@@ -404,28 +412,8 @@ final class WaveView: NSView {
     var levels: [CGFloat] = [0, 0]
     var targets: [CGFloat] = [0, 0]
     var active = true
-    var phase: CGFloat = 0
     var timer: Timer?
     var onClick: (() -> Void)?
-
-    let fade: CAGradientLayer = {
-        let g = CAGradientLayer()
-        g.colors = [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
-        g.locations = [0, 0.3, 0.7, 1]
-        g.startPoint = CGPoint(x: 0, y: 0.5)
-        g.endPoint = CGPoint(x: 1, y: 0.5)
-        return g
-    }()
-
-    override func layout() {
-        super.layout()
-        wantsLayer = true
-        layer?.mask = fade
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        fade.frame = bounds
-        CATransaction.commit()
-    }
 
     override func viewDidMoveToWindow() {
         timer?.invalidate()
@@ -437,6 +425,12 @@ final class WaveView: NSView {
 
     func set(_ i: Int, _ v: Float) { targets[i] = max(targets[i], CGFloat(v)) }
 
+    let count = 14
+    lazy var jitter = [CGFloat](repeating: 0.7, count: count)
+    lazy var jitterTarget = [CGFloat](repeating: 0.7, count: count)
+    lazy var core = [CGFloat](repeating: 0.15, count: count)
+    lazy var coreTarget = [CGFloat](repeating: 0.15, count: count)
+
     func tick() {
         guard window?.isVisible == true else { return }
         for i in 0..<2 {
@@ -444,64 +438,87 @@ final class WaveView: NSView {
             levels[i] += (t - levels[i]) * (t > levels[i] ? 0.6 : 0.15)
             targets[i] *= 0.8
         }
-        phase += 0.22
+        for k in 0..<count {
+            if abs(jitter[k] - jitterTarget[k]) < 0.05 { jitterTarget[k] = .random(in: 0.35...1) }
+            jitter[k] += (jitterTarget[k] - jitter[k]) * 0.35
+            if abs(core[k] - coreTarget[k]) < 0.04 { coreTarget[k] = .random(in: 0.08...0.35) }
+            core[k] += (coreTarget[k] - core[k]) * 0.3
+        }
         needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) { onClick?() }
 
     override func draw(_ dirtyRect: NSRect) {
-        let w = bounds.width, mid = bounds.midY, maxAmp = bounds.height / 2 - 1
+        let w = bounds.width, h = bounds.height
         guard w >= 2 else { return }
-        guard active else {
-            NSColor.tertiaryLabelColor.setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: mid - 0.5, width: w, height: 1)).fill()
-            return
-        }
-        for (i, color) in [(1, NSColor.systemGreen), (0, NSColor.systemYellow)] {
-            let amp = 1 + levels[i] * (maxAmp - 1)
-            for (freq, alpha, width, speed) in [(1.6, 1.0, 1.6, 1.0), (2.4, 0.55, 1.1, -0.7), (3.3, 0.3, 0.8, 1.4)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
-                let path = NSBezierPath()
-                path.lineWidth = width
-                for x in stride(from: CGFloat(0), through: w, by: 1.5) {
-                    let nx = x / w
-                    let env = pow(1 - pow(2 * nx - 1, 2), 2)
-                    let y = mid + amp * env * sin(2 * .pi * freq * nx + phase * speed + CGFloat(i) * 1.7)
-                    x == 0 ? path.move(to: NSPoint(x: x, y: y)) : path.line(to: NSPoint(x: x, y: y))
-                }
-                color.withAlphaComponent(alpha).setStroke()
-                path.stroke()
+        let barW: CGFloat = 2.5, pitch: CGFloat = 4.25, minH: CGFloat = 2.5
+        let n = min(count, Int((w + pitch - barW) / pitch))
+        guard n > 1 else { return }
+        let yellow = NSColor(displayP3Red: 0xFE / 255.0, green: 0xFB / 255.0, blue: 0x65 / 255.0, alpha: 1)
+        let green = NSColor(displayP3Red: 0x82 / 255.0, green: 0xF6 / 255.0, blue: 0x5D / 255.0, alpha: 1)
+        let amber = NSColor(displayP3Red: 0xF8 / 255.0, green: 0xCF / 255.0, blue: 0x54 / 255.0, alpha: 1)
+        let me = active ? levels[0] : 0, them = active ? levels[1] : 0
+        for k in 0..<n {
+            let u = CGFloat(k) / CGFloat(n - 1)
+            let wMe = u * u * (3 - 2 * u)
+            let a = them * (1 - wMe), b = me * wMe
+            let amp = min(1, (a + b) * jitter[k] * 1.6)
+            let bh = max(minH, pow(amp, 0.75) * (h - 2))
+            let x = w - CGFloat(n - k) * pitch + (pitch - barW)
+            func capsule(_ height: CGFloat) -> NSBezierPath {
+                NSBezierPath(roundedRect: NSRect(x: x, y: (h - height) / 2, width: barW, height: height), xRadius: barW / 2, yRadius: min(barW, height) / 2)
             }
+            guard active else { NSColor.tertiaryLabelColor.setFill(); capsule(bh).fill(); continue }
+            guard bh > minH + 0.5 else { yellow.setFill(); capsule(bh).fill(); continue }
+            (b > a && me > 0.08 ? amber : green).setFill()
+            capsule(bh).fill()
+            yellow.setFill()
+            capsule(max(1.5, bh * core[k])).fill()
         }
     }
 }
 
-let numberPattern = try! NSRegularExpression(pattern: "[$€£]?\\d[\\d,.]*\\s?(%|x|k|m|bn|million|billion|thousand|pts?|bps)?", options: .caseInsensitive)
+let numberPattern = try! NSRegularExpression(pattern: "[$€£]?\\d[\\d,.]*(?:\\s?(?:%|(?:x|k|m|mn|b|bn|t|tn|thousand|million|billion|trillion|pts?|bps)(?![a-z])))?", options: .caseInsensitive)
 
-let numberValue = try! NSRegularExpression(pattern: "(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k|million|thousand|bn|billion)?\\b", options: .caseInsensitive)
+let numberValue = try! NSRegularExpression(pattern: "(\\d[\\d,]*(?:\\.\\d+)?)\\s*(k|thousand|m|mn|million|b|bn|billion|t|tn|trillion)?(?![a-z])", options: .caseInsensitive)
 
-func numberKeys(_ s: String) -> Set<String> {
+struct Num { let v: Double; let scaled: Bool; let tol: Double }
+
+func numbers(_ s: String) -> [Num] {
     let ns = s as NSString
-    var out = Set<String>()
-    for m in numberValue.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
-        guard var v = Double(ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: "")) else { continue }
+    return numberValue.matches(in: s, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+        let digits = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: "")
+        guard let v = Double(digits) else { return nil }
+        var scale = 1.0
         if m.range(at: 2).location != NSNotFound {
             switch ns.substring(with: m.range(at: 2)).lowercased() {
-            case "k", "thousand": v *= 1e3
-            case "million": v *= 1e6
-            default: v *= 1e9
+            case "k", "thousand": scale = 1e3
+            case "m", "mn", "million": scale = 1e6
+            case "t", "tn", "trillion": scale = 1e12
+            default: scale = 1e9
             }
         }
-        out.insert(String(format: "%g", v))
+        let decimals = digits.split(separator: ".").dropFirst().first?.count ?? 0
+        return Num(v: v * scale, scaled: scale > 1, tol: 0.5 * pow(10, -Double(decimals)) * scale * 1.0001)
     }
-    return out
+}
+
+func backed(_ n: Num, by known: [Num]) -> Bool {
+    known.contains { k in
+        if abs(n.v - k.v) <= n.tol { return true }
+        guard n.scaled != k.scaled else { return false }
+        return [1e3, 1e6, 1e9, 1e12].contains { f in
+            n.scaled ? abs(n.v - k.v * f) <= n.tol : abs(n.v * f - k.v) <= n.tol * f
+        }
+    }
 }
 
 nonisolated(unsafe) var textScale: CGFloat = defaults.double(forKey: "textScale") > 0 ? defaults.double(forKey: "textScale") : 1
 let windowSizes: [(String, CGFloat)] = [("Small", 400), ("Default", 480), ("Large", 580), ("Extra Large", 700)]
 let textSizes: [(String, CGFloat)] = [("Small", 0.975), ("Default", 1), ("Large", 1.15), ("Extra Large", 1.3)]
 
-func styled(_ text: String, known: Set<String>? = nil, flagged: Set<Int> = []) -> NSAttributedString {
+func styled(_ text: String, known: [Num]? = nil, flagged: Set<Int> = []) -> NSAttributedString {
     let out = NSMutableAttributedString()
     var first = true
     var lineNo = 0
@@ -528,7 +545,7 @@ func styled(_ text: String, known: Set<String>? = nil, flagged: Set<Int> = []) -
         let ns = piece.string as NSString
         for m in numberPattern.matches(in: piece.string, range: NSRange(location: 0, length: ns.length)) {
             piece.addAttribute(.font, value: NSFont.systemFont(ofSize: font.pointSize, weight: .bold), range: m.range)
-            if let known, !numberKeys(ns.substring(with: m.range)).isSubset(of: known) {
+            if let known, !numbers(ns.substring(with: m.range)).allSatisfy({ backed($0, by: known) }) {
                 piece.addAttribute(.foregroundColor, value: NSColor.systemOrange, range: m.range)
             }
         }
@@ -637,6 +654,23 @@ final class ArrowEditor: NSTextView {
     override func cursorUpdate(with event: NSEvent) { NSCursor.arrow.set() }
     override func mouseMoved(with event: NSEvent) { NSCursor.arrow.set() }
     override func mouseDragged(with event: NSEvent) { super.mouseDragged(with: event); NSCursor.arrow.set() }
+    var onFocus: ((Bool) -> Void)?
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocus?(true) }
+        return ok
+    }
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { onFocus?(false) }
+        return ok
+    }
+    override func paste(_ sender: Any?) { isFieldEditor ? super.paste(sender) : pasteAsPlainText(sender) }
+    override func cancelOperation(_ sender: Any?) { isFieldEditor ? super.cancelOperation(sender) : window?.cancelOperation(sender) }
+}
+
+final class ArrowLabel: NSTextField {
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
 }
 
 final class AskField: NSTextField {
@@ -712,7 +746,7 @@ final class Panel: NSPanel {
         return e
     }()
     override var canBecomeKey: Bool { true }
-    override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? { object is AskField ? editor : super.fieldEditor(createFlag, for: object) }
+    override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? { object is NSTextField ? editor : super.fieldEditor(createFlag, for: object) }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     var onEscape: (() -> Void)?
     var onTextSize: ((Int) -> Void)?
@@ -731,8 +765,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var panel: Panel!
     let input = AskField()
     let pill = FieldPill()
-    let live = NSTextField(wrappingLabelWithString: "")
-    let question = NSTextField(wrappingLabelWithString: "")
+    let live = ArrowLabel(wrappingLabelWithString: "")
+    let question = ArrowLabel(wrappingLabelWithString: "")
     let output = ArrowEditor()
     let sources = NSTextField(labelWithString: "")
     let wave = WaveView()
@@ -754,6 +788,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var liveTop: NSLayoutConstraint!
     var bg: NotchView!
     var arrowRefs: [EventHotKeyRef] = []
+    var hovering = false
+    var topics: [String] = []
     var toastPanel: NSPanel?
     var captureArmed = false
     var captured = ""
@@ -808,7 +844,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
-        if defaults.bool(forKey: "hideFromShare") { panel.sharingType = .none }
+        if hideFromShare { panel.sharingType = .none }
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.appearance = NSAppearance(named: .darkAqua)
@@ -817,7 +853,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.contentView = bg
         panel.onEscape = { [weak self] in self?.hide() }
         panel.onTextSize = { [weak self] in self?.stepTextSize($0) }
-        bg.onHover = { [weak self] in self?.setArrowKeys($0) }
+        bg.onHover = { [weak self] in
+            guard let self else { return }
+            self.hovering = $0
+            self.updateArrowKeys()
+        }
         bg.onResize = { [weak self] dw in self?.resize(dw) }
         bg.onResizeEnd = { [weak self] reset in self?.endResize(reset) }
         content.translatesAutoresizingMaskIntoConstraints = false
@@ -858,7 +898,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         live.maximumNumberOfLines = 2
         live.lineBreakMode = .byTruncatingHead
 
-        output.isEditable = false
+        output.isEditable = true
+        output.allowsUndo = true
+        output.isAutomaticQuoteSubstitutionEnabled = false
+        output.isAutomaticTextCompletionEnabled = false
+        output.onFocus = { [weak self] _ in DispatchQueue.main.async { self?.updateArrowKeys() } }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: panel, queue: .main) { [weak self] _ in self?.updateArrowKeys() }
+        }
         output.drawsBackground = false
         output.textColor = .labelColor
         output.textContainerInset = NSSize(width: 0, height: 2)
@@ -1092,6 +1139,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func updateArrowKeys() {
+        setArrowKeys(hovering && !(panel.isKeyWindow && panel.firstResponder === output))
+    }
+
     func setArrowKeys(_ on: Bool) {
         for ref in arrowRefs { UnregisterEventHotKey(ref) }
         arrowRefs = []
@@ -1262,6 +1313,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         input.font = .systemFont(ofSize: 15 * textScale)
         live.font = .systemFont(ofSize: 11 * textScale)
         output.font = .systemFont(ofSize: 13 * textScale)
+        output.typingAttributes = [.font: NSFont.systemFont(ofSize: 13 * textScale), .foregroundColor: NSColor.labelColor]
         sources.font = .systemFont(ofSize: 11 * textScale)
     }
 
@@ -1354,7 +1406,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.ignoresMouseEvents = true
         p.animationBehavior = .none
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        if defaults.bool(forKey: "hideFromShare") { p.sharingType = .none }
+        if hideFromShare { p.sharingType = .none }
         let bgView = NSView(frame: NSRect(origin: .zero, size: frame.size))
         bgView.wantsLayer = true
         bgView.layer?.backgroundColor = NSColor.black.cgColor
@@ -1390,6 +1442,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pending = [:]
         summary = ""
         summarized = 0
+        topics = []
         meetingID += 1
         refreshLive()
         dbg("new meeting")
@@ -1423,6 +1476,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleListening() {
         listening.toggle()
         updateListenButton()
+        if listening {
+            do { try engine.start() } catch { dbg("mic restart error \(error)") }
+            do { try system?.start() } catch { dbg("system audio restart error \(error)") }
+        } else {
+            engine.stop()
+            system?.stop()
+        }
     }
 
     func updateListenButton() {
@@ -1437,6 +1497,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func answer(_ q: String, auto: Bool) {
         dbg("answering: \(q)")
+        if panel.firstResponder === output { panel.makeFirstResponder(nil) }
         question.stringValue = q
         task?.cancel()
         generation += 1
@@ -1445,14 +1506,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !panel.isVisible || closing { show(focus: false) }
         }
         let recentContext = lines.suffix(3).map(\.text).joined(separator: " ")
-        let hits = index.search(q + " " + recentContext)
+        let hits = index.search(q + " " + recentContext, prefer: Set(topics))
+        if let top = hits.first.map({ folder($0.note) }), top != profileDir {
+            topics = Array((topics.filter { $0 != top } + [top]).suffix(2))
+        }
         var seen = Set<String>()
         let names = hits.map(\.note).filter { seen.insert($0).inserted }
         sources.stringValue = names.isEmpty ? "No notes" : names.map { ($0 as NSString).lastPathComponent }.joined(separator: " · ")
         sources.toolTip = names.joined(separator: "\n")
         output.string = ""
         let convo = transcript()
-        let known = numberKeys(aboutMe() + "\n" + hits.map(\.text).joined(separator: "\n") + "\n" + q + "\n" + convo)
+        let known = numbers(aboutMe() + "\n" + hits.map(\.text).joined(separator: "\n") + "\n" + q + "\n" + convo)
         var full = ""
         task = Task { @MainActor in
             do {
@@ -1507,8 +1571,8 @@ if args.count > 2, args[1] == "--ask" {
             fflush(stdout)
         }
         print(String(format: "\n\nfirst token %.2fs, total %.2fs", first ?? -1, Date().timeIntervalSince(start)))
-        let known = numberKeys(aboutMe() + "\n" + hits.map(\.text).joined(separator: "\n") + "\n" + args[2])
-        print("orange numbers:", numberKeys(answerText).subtracting(known).sorted())
+        let known = numbers(aboutMe() + "\n" + hits.map(\.text).joined(separator: "\n") + "\n" + args[2])
+        print("orange numbers:", numbers(answerText).filter { !backed($0, by: known) }.map { String(format: "%g", $0.v) })
         let flagged = await unsupportedLines(answerText, context: hits, transcript: "")
         let ls = answerText.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         for n in flagged.sorted() where n <= ls.count { print("orange line \(n):", ls[n - 1]) }

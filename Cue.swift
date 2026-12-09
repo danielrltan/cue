@@ -1066,8 +1066,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         menu.addItem(withTitle: "Show / Hide   ⌘\\", action: #selector(menuToggle), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Answer what was just said   ⌘⇧⏎", action: #selector(menuAnswer), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Answer what's said next   ⌘]", action: #selector(toggleCapture), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Answer what was just said   ⌘[", action: #selector(menuAnswer), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Answer my words   ⌘]", action: #selector(toggleCapture), keyEquivalent: "").target = self
         menu.addItem(.separator())
         listenItem = menu.addItem(withTitle: "Listening", action: #selector(toggleListening), keyEquivalent: "")
         listenItem.target = self
@@ -1133,7 +1133,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return noErr
         }, 2, &specs, Unmanaged.passUnretained(self).toOpaque(), nil)
-        for (id, key, mods) in [(1, kVK_ANSI_Backslash, cmdKey), (2, kVK_Return, cmdKey | shiftKey), (5, kVK_ANSI_RightBracket, cmdKey)] {
+        for (id, key, mods) in [(1, kVK_ANSI_Backslash, cmdKey), (2, kVK_ANSI_LeftBracket, cmdKey), (5, kVK_ANSI_RightBracket, cmdKey)] {
             var ref: EventHotKeyRef?
             let st = RegisterEventHotKey(UInt32(key), UInt32(mods), EventHotKeyID(signature: 0x43554521, id: UInt32(id)), GetApplicationEventTarget(), 0, &ref)
             if st != noErr { NSLog("Cue: hotkey \(id) failed to register (\(st))") }

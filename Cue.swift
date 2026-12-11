@@ -277,6 +277,7 @@ final class Feed {
     let cont: AsyncStream<AnalyzerInput>.Continuation
     let format: AVAudioFormat
     var converter: AVAudioConverter?
+    var seconds: Double = 0
 
     init(cont: AsyncStream<AnalyzerInput>.Continuation, format: AVAudioFormat) { self.cont = cont; self.format = format }
 
@@ -292,16 +293,16 @@ final class Feed {
             status.pointee = .haveData
             return buf
         }
-        if out.frameLength > 0 { cont.yield(AnalyzerInput(buffer: out)) }
+        if out.frameLength > 0 { seconds += Double(out.frameLength) / format.sampleRate; cont.yield(AnalyzerInput(buffer: out)) }
     }
 }
 
 final class Transcriber {
     var analyzer: SpeechAnalyzer?
 
-    func start(onText: @escaping (String, Bool) -> Void) async throws -> Feed {
+    func start(onText: @escaping (String, Bool, [(Double, String)]) -> Void) async throws -> Feed {
         let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) ?? Locale(identifier: "en-US")
-        let module = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
+        let module = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange])
         if let req = try await AssetInventory.assetInstallationRequest(supporting: [module]) { try await req.downloadAndInstall() }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
             throw NSError(domain: "cue", code: 2, userInfo: [NSLocalizedDescriptionKey: "No speech format for \(locale.identifier)"])
@@ -314,7 +315,8 @@ final class Transcriber {
             do {
                 for try await r in module.results {
                     let s = String(r.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !s.isEmpty { onText(s, r.isFinal) }
+                    let words = r.text.runs[\.audioTimeRange].compactMap { tr, range in tr.map { ($0.start.seconds, String(r.text[range].characters)) } }
+                    if !s.isEmpty { onText(s, r.isFinal, words) }
                 }
             } catch { NSLog("Cue transcriber: \(error)"); dbg("transcriber error \(error)") }
         }
@@ -700,19 +702,65 @@ final class AskField: NSTextField {
     }
 }
 
+func squircle(_ b: CGRect, _ radius: CGFloat) -> CGPath {
+    let r = min(radius, min(b.width, b.height) / 2 / 1.52866483)
+    let p = CGMutablePath()
+    p.move(to: CGPoint(x: b.midX, y: b.maxY))
+    NotchView.corner(p, CGPoint(x: b.minX, y: b.maxY), CGVector(dx: -1, dy: 0), CGVector(dx: 0, dy: -1), r)
+    NotchView.corner(p, CGPoint(x: b.minX, y: b.minY), CGVector(dx: 0, dy: -1), CGVector(dx: 1, dy: 0), r)
+    NotchView.corner(p, CGPoint(x: b.maxX, y: b.minY), CGVector(dx: 1, dy: 0), CGVector(dx: 0, dy: 1), r)
+    NotchView.corner(p, CGPoint(x: b.maxX, y: b.maxY), CGVector(dx: 0, dy: 1), CGVector(dx: -1, dy: 0), r)
+    p.closeSubpath()
+    return p
+}
+
+func keycap(_ key: String, font: NSFont, color: NSColor) -> NSAttributedString {
+    let f = NSFont.systemFont(ofSize: font.pointSize * 0.75, weight: .medium)
+    let attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: color]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: key, attributes: attrs))
+    let glyph = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+    let h = (font.pointSize * 1.1).rounded()
+    let size = NSSize(width: max(h, (glyph.width + 8).rounded()), height: h)
+    let image = NSImage(size: size, flipped: false) { r in
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+        ctx.addPath(squircle(r.insetBy(dx: 0.5, dy: 0.5), 4))
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.08).cgColor)
+        ctx.setStrokeColor(color.withAlphaComponent(0.5).cgColor)
+        ctx.setLineWidth(1)
+        ctx.drawPath(using: .fillStroke)
+        ctx.textPosition = CGPoint(x: (r.width - glyph.width) / 2 - glyph.minX, y: (r.height - glyph.height) / 2 - glyph.minY)
+        CTLineDraw(line, ctx)
+        return true
+    }
+    let a = NSTextAttachment()
+    a.image = image
+    a.bounds = CGRect(x: 0, y: (font.capHeight - h) / 2, width: size.width, height: size.height)
+    return NSAttributedString(attachment: a)
+}
+
 final class FieldPill: NSView {
     var hovering = false
     var focused = false
     var area: NSTrackingArea?
     var onClick: (() -> Void)?
+    let shape = CAShapeLayer()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.cornerCurve = .continuous
-        layer?.borderWidth = 1
+        shape.lineWidth = 1
+        layer?.addSublayer(shape)
         paint(0)
+    }
+
+    override func layout() {
+        super.layout()
+        let p = squircle(bounds.insetBy(dx: 0.5, dy: 0.5), 6)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shape.frame = bounds
+        shape.path = p
+        CATransaction.commit()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -732,19 +780,22 @@ final class FieldPill: NSView {
     override func mouseDown(with event: NSEvent) { press(); onClick?() }
 
     func press() {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shape.fillColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        CATransaction.commit()
         paint(0.35)
     }
 
     func setFocused(_ on: Bool) { focused = on; paint(0.2) }
 
     func paint(_ duration: Double) {
-        NSAnimationContext.runAnimationGroup { c in
-            c.duration = duration
-            c.allowsImplicitAnimation = duration > 0
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(focused ? 0.11 : hovering ? 0.09 : 0.05).cgColor
-            layer?.borderColor = (focused ? NSColor.controlAccentColor.withAlphaComponent(0.6) : NSColor.white.withAlphaComponent(hovering ? 0.1 : 0)).cgColor
-        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        CATransaction.setDisableActions(duration == 0)
+        shape.fillColor = NSColor.white.withAlphaComponent(focused ? 0.11 : hovering ? 0.09 : 0.05).cgColor
+        shape.strokeColor = (focused ? NSColor.controlAccentColor.withAlphaComponent(0.6) : NSColor.white.withAlphaComponent(hovering ? 0.1 : 0)).cgColor
+        CATransaction.commit()
     }
 }
 
@@ -812,8 +863,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var topics: [String] = []
     var toastPanel: NSPanel?
     var captureArmed = false
-    var captured = ""
-    var captureTimer: Timer?
+    var captureFrom: Double?
+    var capFinal: [(Double, String)] = []
+    var capLive: [(Double, String)] = []
+    var meFeed: Feed?
     var scrollTimer: Timer?
     var scrollDir: CGFloat = 0
     var scrollTicks = 0
@@ -893,7 +946,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ])
         let inset = bg.flare + 10
 
-        input.placeholderString = "Ask your notes…"
         input.usesSingleLineMode = true
         input.cell?.wraps = false
         input.cell?.isScrollable = true
@@ -1288,7 +1340,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func startListening() async {
         do {
-            let themFeed = try await themT.start { [weak self] s, final in DispatchQueue.main.async { self?.heard("Them", s, final) } }
+            let themFeed = try await themT.start { [weak self] s, final, _ in DispatchQueue.main.async { self?.heard("Them", s, final) } }
             let sys = SystemAudio { [weak self] buf in
                 guard self?.listening == true else { return }
                 themFeed.push(buf)
@@ -1304,7 +1356,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         do {
             guard await AVCaptureDevice.requestAccess(for: .audio) else { throw NSError(domain: "cue", code: 3) }
-            let meFeed = try await meT.start { [weak self] s, final in DispatchQueue.main.async { self?.heard("Me", s, final) } }
+            let meFeed = try await meT.start { [weak self] s, final, words in DispatchQueue.main.async { self?.heard("Me", s, final, words) } }
+            self.meFeed = meFeed
             let node = engine.inputNode
             node.installTap(onBus: 0, bufferSize: 4096, format: node.outputFormat(forBus: 0)) { [weak self] buf, _ in
                 guard self?.listening == true else { return }
@@ -1319,7 +1372,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func heard(_ who: String, _ text: String, _ final: Bool) {
+    func heard(_ who: String, _ text: String, _ final: Bool, _ words: [(Double, String)] = []) {
+        if who == "Me" && captureFrom != nil {
+            if final { capFinal += words; capLive = [] } else { capLive = words }
+        }
         if final {
             pending[who] = nil
             if who == "Me" {
@@ -1342,7 +1398,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let last = lines.last, Date().timeIntervalSince(last.at) > 1200 { newMeeting() }
         lines.append((who, text, Date()))
         if lines.count - summarized >= 10 && !summarizing { updateSummary() }
-        if captureArmed { capture(text); refreshLive(); return }
+        if captureFrom != nil { refreshLive(); return }
         if who == "Me" { autoAt = .distantPast }
         if who == "Them" {
             let recent = Date().timeIntervalSince(autoAt) < 12
@@ -1395,6 +1451,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applyTextSize() {
         question.font = .systemFont(ofSize: 12 * textScale, weight: .medium)
         input.font = .systemFont(ofSize: 15 * textScale)
+        let font = NSFont.systemFont(ofSize: 15 * textScale), color = NSColor.placeholderTextColor
+        let hint = NSMutableAttributedString(string: "Type a question or ", attributes: [.font: font, .foregroundColor: color])
+        hint.append(keycap("⌘", font: font, color: color))
+        hint.append(NSAttributedString(string: " ", attributes: [.font: NSFont.systemFont(ofSize: 4)]))
+        hint.append(keycap("]", font: font, color: color))
+        hint.append(NSAttributedString(string: " and speak it", attributes: [.font: font, .foregroundColor: color]))
+        input.placeholderAttributedString = hint
         live.font = .systemFont(ofSize: 11 * textScale)
         output.font = .systemFont(ofSize: 13 * textScale)
         output.typingAttributes = [.font: NSFont.systemFont(ofSize: 13 * textScale), .foregroundColor: NSColor.labelColor]
@@ -1438,35 +1501,33 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func toggleCapture() {
-        captureTimer?.invalidate()
         if captureArmed {
             captureArmed = false
-            captured = ""
-            toast("Cancelled", icon: "xmark.circle.fill", tint: .secondaryLabelColor)
+            dismissToast()
+            let from = captureFrom ?? 0, to = meFeed?.seconds ?? .infinity
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                guard let self else { return }
+                let q = (self.capFinal + self.capLive).filter { $0.0 >= from - 0.15 && $0.0 <= to }
+                    .map { $0.1.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+                self.captureFrom = nil
+                self.capFinal = []
+                self.capLive = []
+                if q.isEmpty { self.toast("Didn't catch anything", icon: "xmark.circle.fill", tint: .secondaryLabelColor) }
+                else { self.answer(q, auto: true) }
+            }
+            return
+        }
+        guard captureFrom == nil else { return }
+        guard listening, let feed = meFeed else {
+            toast("Listening is off", icon: "mic.slash.fill", tint: .secondaryLabelColor)
             return
         }
         captureArmed = true
-        captured = ""
+        capFinal = []
+        capLive = []
+        captureFrom = feed.seconds
         if !isOpen { show(focus: false) }
-        toast("Listening for your question", icon: "ear.fill", tint: .controlAccentColor, sticky: true)
-        captureTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
-            guard let self, self.captureArmed, self.captured.isEmpty else { return }
-            self.captureArmed = false
-            self.dismissToast()
-        }
-    }
-
-    func capture(_ text: String) {
-        captured += (captured.isEmpty ? "" : " ") + text
-        captureTimer?.invalidate()
-        captureTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
-            guard let self, self.captureArmed else { return }
-            self.captureArmed = false
-            self.dismissToast()
-            let q = self.captured
-            self.captured = ""
-            self.answer(q, auto: true)
-        }
+        toast("Speak, then ⌘ ] to send", icon: "ear.fill", tint: .controlAccentColor, sticky: true)
     }
 
     func toast(_ text: String, icon: String = "checkmark.circle.fill", tint: NSColor = .systemGreen, sticky: Bool = false) {
@@ -1671,8 +1732,8 @@ if args.count > 2, args[1] == "--transcribe" {
     let file = try AVAudioFile(forReading: URL(fileURLWithPath: args[2]))
     let t = Transcriber()
     let start = Date()
-    let feed = try await t.start { s, final in
-        if final { print(String(format: "%.1fs", Date().timeIntervalSince(start)), isQuestion(s) ? "QUESTION:" : "said:", s) }
+    let feed = try await t.start { s, final, words in
+        if final { print(String(format: "%.1fs", Date().timeIntervalSince(start)), isQuestion(s) ? "QUESTION:" : "said:", s, words.map { String(format: "%.2f", $0.0) + $0.1 }) }
     }
     let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096)!
     while (try? file.read(into: buf)) != nil, buf.frameLength > 0 { feed.push(buf) }
